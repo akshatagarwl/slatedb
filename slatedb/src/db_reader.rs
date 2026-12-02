@@ -952,10 +952,46 @@ impl DbReader {
         rand: Arc<DbRand>,
         recorder: slatedb_common::metrics::MetricsRecorderHelper,
     ) -> Result<Self, SlateDBError> {
+        Self::open_with_manifest(
+            None,
+            manifest_store,
+            table_store,
+            wal_store,
+            mode,
+            wal_reader,
+            merge_operator,
+            segment_extractor,
+            options,
+            system_clock,
+            rand,
+            recorder,
+        )
+        .await
+    }
+
+    /// Like `open_internal`, but reuses a manifest the caller just loaded
+    /// instead of reading it again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_with_manifest(
+        loaded: Option<StoredManifest>,
+        manifest_store: Arc<ManifestStore>,
+        table_store: Arc<TableStore>,
+        wal_store: Arc<WalTableStore>,
+        mode: DbReaderMode,
+        wal_reader: Option<Arc<dyn WalReaderTrait>>,
+        merge_operator: Option<MergeOperatorType>,
+        segment_extractor: Option<Arc<dyn PrefixExtractor>>,
+        options: DbReaderOptions,
+        system_clock: Arc<dyn SystemClock>,
+        rand: Arc<DbRand>,
+        recorder: slatedb_common::metrics::MetricsRecorderHelper,
+    ) -> Result<Self, SlateDBError> {
         Self::validate_options(mode, &options)?;
 
-        let manifest =
-            StoredManifest::load(Arc::clone(&manifest_store), system_clock.clone()).await?;
+        let manifest = match loaded {
+            Some(manifest) => manifest,
+            None => StoredManifest::load(Arc::clone(&manifest_store), system_clock.clone()).await?,
+        };
         if !manifest.db_state().initialized {
             return Err(SlateDBError::InvalidDBState);
         }
@@ -1614,6 +1650,53 @@ mod tests {
 
         assert!(wal_reader.last_wal_file_id_calls.load(Ordering::Relaxed) > 0);
         assert!(wal_reader.iterator_calls.load(Ordering::Relaxed) > 0);
+        reader.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn db_reader_builder_should_load_latest_manifest_once() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_reader_single_manifest_load");
+        let db = Db::open(path.clone(), Arc::clone(&inner)).await.unwrap();
+        db.put(b"key", b"value").await.unwrap();
+        let checkpoint = db
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+
+        let manifest_dir = format!("{path}/manifest/");
+        let manifest_id = |location: &str| -> Option<u64> {
+            location
+                .strip_prefix(&manifest_dir)?
+                .strip_suffix(".manifest")?
+                .parse()
+                .ok()
+        };
+        let mut latest_id = 0;
+        let mut listing = inner.list(Some(&Path::from(manifest_dir.as_str())));
+        while let Some(meta) = futures::StreamExt::next(&mut listing).await {
+            if let Some(id) = manifest_id(meta.unwrap().location.as_ref()) {
+                latest_id = latest_id.max(id);
+            }
+        }
+
+        // Checkpoint mode has no manifest poller, so every recorded request
+        // comes from `build`.
+        let recording = Arc::new(test_utils::RecordingObjectStore::new(inner));
+        let reader = DbReader::builder(path, recording.clone() as Arc<dyn ObjectStore>)
+            .with_reader_mode(DbReaderMode::Checkpoint(checkpoint.id))
+            .build()
+            .await
+            .unwrap();
+
+        // Loading the latest manifest a second time probes the next ID.
+        let probes: Vec<_> = recording
+            .get_locations()
+            .into_iter()
+            .filter(|location| manifest_id(location.as_ref()).is_some_and(|id| id > latest_id))
+            .collect();
+        assert!(probes.is_empty(), "unexpected manifest probes: {probes:?}");
         reader.close().await.unwrap();
     }
 

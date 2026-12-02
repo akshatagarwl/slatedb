@@ -1788,6 +1788,7 @@ mod tests {
 #[derive(Clone, Debug)]
 pub(crate) enum RecordedCall {
     Get {
+        location: Path,
         head: bool,
         range: Option<GetRange>,
         kind: Option<TableStoreKind>,
@@ -1890,6 +1891,17 @@ impl RecordingObjectStore {
             .collect()
     }
 
+    pub(crate) fn get_locations(&self) -> Vec<Path> {
+        self.calls
+            .lock()
+            .iter()
+            .filter_map(|c| match c {
+                RecordedCall::Get { location, .. } => Some(location.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn write_kinds(&self) -> Vec<Option<TableStoreKind>> {
         self.calls
             .lock()
@@ -1944,6 +1956,7 @@ impl ObjectStore for RecordingObjectStore {
     ) -> object_store::Result<GetResult> {
         let tag = ObjectStoreCallTag::from_extensions(&options.extensions);
         self.calls.lock().push(RecordedCall::Get {
+            location: location.clone(),
             head: options.head,
             range: options.range.clone(),
             kind: tag.as_ref().map(|t| t.kind),

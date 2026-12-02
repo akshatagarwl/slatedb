@@ -2079,7 +2079,10 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             TableStoreKind::Reader,
         ));
 
-        DbReader::open_internal(
+        // Reuse the manifest loaded above: loading it again costs a probe for
+        // the next manifest ID and a boundary check, two serial requests.
+        DbReader::open_with_manifest(
+            latest_manifest,
             manifest_store,
             table_store,
             wal_store,
